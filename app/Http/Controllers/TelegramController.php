@@ -32,11 +32,22 @@ class TelegramController extends Controller
         $message = $request->input('message');
         if (!$message) return response()->json(['ok' => true]);
 
-        $chatId = $message['chat']['id'];
+        $chatId = data_get($message, 'chat.id');
+        if ($chatId === null) return response()->json(['ok' => true]);
 
-        // Verificar que el usuario esté en la lista de permitidos
-        $allowedUsers = array_filter(explode(',', env('ALLOWED_USERS', '')));
-        if (!empty($allowedUsers) && !in_array((string)$chatId, $allowedUsers)) {
+        // Lista blanca. Falla CERRADO: si ALLOWED_USERS está vacío o mal puesto,
+        // nadie entra (antes, vacío = todos entraban).
+        $allowedUsers = $this->usuariosPermitidos();
+
+        if (empty($allowedUsers)) {
+            logger()->error('Wanda: ALLOWED_USERS está vacío o no se pudo leer; se rechaza a todos los chats.');
+        }
+
+        if (!in_array((string) $chatId, $allowedUsers, true)) {
+            logger()->warning('Wanda: chat no autorizado', [
+                'chat_id'  => $chatId,
+                'username' => data_get($message, 'from.username'),
+            ]);
             $this->sendMessage($chatId, "🚫 No tienes acceso a Wanda.");
             return response()->json(['ok' => true]);
         }
@@ -93,6 +104,17 @@ class TelegramController extends Controller
         }
 
         return response()->json(['ok' => true]);
+    }
+
+    /**
+     * Chat IDs permitidos, de config('app.allowed_users') (nunca env() aquí: con
+     * config:cache env() devuelve vacío). Tolera espacios: "111, 222 ,333".
+     */
+    private function usuariosPermitidos(): array
+    {
+        $ids = array_map('trim', explode(',', (string) config('app.allowed_users')));
+
+        return array_values(array_filter($ids, fn ($id) => $id !== ''));
     }
 
     // ─────────────────────────────────────────────────────
