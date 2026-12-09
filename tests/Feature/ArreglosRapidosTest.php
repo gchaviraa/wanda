@@ -23,7 +23,9 @@ class ArreglosRapidosTest extends TestCase
             'app.allowed_users'  => '111',
             'app.wanda_api_url'  => self::API,
             'app.gemini_api_key' => 'llave-secreta-gemini',
+            'app.telegram_webhook_secret' => 'secreto-de-prueba',
         ]);
+        $this->withHeader('X-Telegram-Bot-Api-Secret-Token', 'secreto-de-prueba');
     }
 
     private function update(string $texto, ?int $updateId = null): array

@@ -124,6 +124,8 @@ return [
     ],
 
     'telegram_token' => env('TELEGRAM_TOKEN'),
+    // secret_token del webhook: Telegram lo manda en cada request. Vacío = se rechaza todo.
+    'telegram_webhook_secret' => env('TELEGRAM_WEBHOOK_SECRET'),
     'wanda_api_url'  => env('WANDA_API_URL'),
     'wanda_token'    => env('WANDA_TOKEN'),
     'gemini_api_key' => env('GEMINI_API_KEY'),

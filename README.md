@@ -97,14 +97,19 @@ Wanda uses Gemini to interpret what the user wants, then communicates with the b
 
 ```env
 TELEGRAM_TOKEN=your-telegram-bot-token
+TELEGRAM_WEBHOOK_SECRET=random-letters-digits-underscore-dash
 WANDA_API_URL=https://your-business-app-url.com
 WANDA_TOKEN=your-secret-token
 GEMINI_API_KEY=your-gemini-api-key
+ALLOWED_USERS=123456789,987654321
 ```
 
+`TELEGRAM_WEBHOOK_SECRET` and `ALLOWED_USERS` fail closed: if either is empty, the bot rejects everything.
+
 ### Register the webhook
+Registers the webhook with `TELEGRAM_WEBHOOK_SECRET` as Telegram's `secret_token`, so the bot only accepts requests that carry it:
 ```bash
-curl "https://api.telegram.org/botYOUR_TOKEN/setWebhook?url=https://your-domain.com/api/telegram/webhook"
+php artisan wanda:registrar-webhook https://your-domain.com/api/telegram/webhook
 ```
 
 ---

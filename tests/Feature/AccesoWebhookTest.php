@@ -18,6 +18,11 @@ class AccesoWebhookTest extends TestCase
         parent::setUp();
 
         Storage::fake('local');
+
+        // El secret_token se prueba en SecretoWebhookTest; aquí siempre es válido.
+        config(['app.telegram_webhook_secret' => 'secreto-de-prueba']);
+        $this->withHeader('X-Telegram-Bot-Api-Secret-Token', 'secreto-de-prueba');
+
         Http::fake([
             'api.telegram.org/*' => Http::response(['ok' => true]),
             '*' => Http::response([], 500),
