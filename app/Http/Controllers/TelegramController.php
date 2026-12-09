@@ -3,9 +3,12 @@
 namespace App\Http\Controllers;
 
 use App\Prompts\WandaPrompt;
+use Illuminate\Contracts\Cache\Repository as CacheRepository;
+use Illuminate\Http\Client\Pool;
+use Illuminate\Http\Client\Response;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Storage;
 
 class TelegramController extends Controller
 {
@@ -52,6 +55,14 @@ class TelegramController extends Controller
             return response()->json(['ok' => true]);
         }
 
+        // Telegram reenvía el mismo update si no recibe un 200 a tiempo. Sin
+        // esto, "agrega 5 al X" o un movimiento se podían aplicar dos veces.
+        $updateId = $request->input('update_id');
+        if ($updateId !== null && !$this->cache()->add("wanda:update:{$updateId}", true, now()->addDay())) {
+            logger()->info('Wanda: update repetido ignorado', ['update_id' => $updateId]);
+            return response()->json(['ok' => true]);
+        }
+
         $texto = trim($message['text'] ?? '');
 
         // "cancelar" termina cualquier flujo activo
@@ -69,6 +80,7 @@ class TelegramController extends Controller
         }
 
         // Pedirle a Gemini que interprete el mensaje
+        $this->enviarEscribiendo($chatId);
         $resultado = $this->preguntarGemini($texto);
         $accion    = $resultado['accion'];
 
@@ -122,19 +134,38 @@ class TelegramController extends Controller
     // Interpreta el mensaje del usuario y decide qué hacer.
     // ─────────────────────────────────────────────────────
 
+    private const GEMINI_MODELO = 'gemini-2.5-flash';
+
+    /**
+     * La llave va en el header x-goog-api-key y no en la URL: si la conexión
+     * falla, el mensaje de la excepción incluye la URL y se escribía en el log.
+     */
+    private function llamarGemini(array $payload, int $timeout)
+    {
+        return Http::timeout($timeout)
+            ->retry(3, 500)
+            ->withHeaders(['x-goog-api-key' => $this->geminiKey])
+            ->post('https://generativelanguage.googleapis.com/v1beta/models/' . self::GEMINI_MODELO . ':generateContent', $payload);
+    }
+
     private function preguntarGemini($mensaje)
     {
         $prompt = WandaPrompt::clasificar($mensaje, now()->format('d/m/Y'));
 
         try {
-            $response = Http::timeout(10)->retry(3, 500)->post(
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={$this->geminiKey}",
-                ['contents' => [['parts' => [['text' => $prompt]]]]]
-            );
+            // Clasificar no necesita "pensar": sin thinking responde en una
+            // fracción del tiempo. responseMimeType obliga a devolver JSON puro.
+            $response = $this->llamarGemini([
+                'contents'         => [['parts' => [['text' => $prompt]]]],
+                'generationConfig' => [
+                    'responseMimeType' => 'application/json',
+                    'thinkingConfig'   => ['thinkingBudget' => 0],
+                ],
+            ], 10);
 
             $texto = $response->json()['candidates'][0]['content']['parts'][0]['text'] ?? '{"accion":"desconocido"}';
             $texto = trim(str_replace(['```json', '```'], '', $texto));
-            $data  = json_decode($texto, true);
+            $data  = json_decode($texto, true) ?: [];
 
             $resultado = [
                 'accion'       => $data['accion']      ?? 'desconocido',
@@ -169,10 +200,7 @@ class TelegramController extends Controller
         $prompt = WandaPrompt::comentarioResumen($data);
 
         try {
-            $response = Http::timeout(10)->retry(3, 500)->post(
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={$this->geminiKey}",
-                ['contents' => [['parts' => [['text' => $prompt]]]]]
-            );
+            $response = $this->llamarGemini(['contents' => [['parts' => [['text' => $prompt]]]]], 10);
 
             return trim($response->json()['candidates'][0]['content']['parts'][0]['text'] ?? '');
 
@@ -196,14 +224,14 @@ class TelegramController extends Controller
             // Máximo 5 iteraciones para evitar loops infinitos
             for ($i = 0; $i < 5; $i++) {
 
-                $response = Http::timeout(30)->retry(3, 500)->post(
-                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={$this->geminiKey}",
-                    [
-                        'system_instruction' => ['parts' => [['text' => WandaPrompt::sistemaFinanciero(now()->format('d/m/Y'))]]],
-                        'contents'           => $mensajes,
-                        'tools'              => [['function_declarations' => WandaPrompt::herramientas()]],
-                    ]
-                );
+                // Aquí sí se deja el "pensamiento" de Gemini: hoy él compara y
+                // suma meses en las corridas, y quitarlo arriesga cifras mal.
+                $this->enviarEscribiendo($chatId);
+                $response = $this->llamarGemini([
+                    'system_instruction' => ['parts' => [['text' => WandaPrompt::sistemaFinanciero(now()->format('d/m/Y'))]]],
+                    'contents'           => $mensajes,
+                    'tools'              => [['function_declarations' => WandaPrompt::herramientas()]],
+                ], 30);
 
                 $candidate = $response->json()['candidates'][0]['content'] ?? null;
                 if (!$candidate) break;
@@ -222,17 +250,18 @@ class TelegramController extends Controller
 
                 // Si hay function calls, ejecutarlas todas
                 if ($funcionParts->isNotEmpty()) {
+                    $llamadas   = $funcionParts->map(fn ($p) => [
+                        'name' => $p['functionCall']['name'],
+                        'args' => (array) ($p['functionCall']['args'] ?? []),
+                    ])->values()->all();
+                    $respuestas = $this->ejecutarHerramientas($llamadas);
+
                     $resultados = [];
-
-                    foreach ($funcionParts as $part) {
-                        $nombreFuncion = $part['functionCall']['name'];
-                        $args          = $part['functionCall']['args'];
-                        $resultado     = $this->ejecutarHerramienta($nombreFuncion, $args);
-
+                    foreach ($llamadas as $i => $llamada) {
                         $resultados[] = [
                             'functionResponse' => [
-                                'name'     => $nombreFuncion,
-                                'response' => $resultado,
+                                'name'     => $llamada['name'],
+                                'response' => $respuestas[$i],
                             ]
                         ];
                     }
@@ -279,52 +308,64 @@ class TelegramController extends Controller
         return $candidate;
     }
 
-    private function ejecutarHerramienta($nombre, $args)
+    /**
+     * Ejecuta las herramientas que Gemini pidió en una misma vuelta, todas en
+     * paralelo (una corrida de 6 meses ya no espera 6 consultas en fila).
+     * Devuelve un resultado por llamada, en el mismo orden.
+     */
+    private function ejecutarHerramientas(array $llamadas): array
     {
-        try {
-            if ($nombre === 'obtener_resumen_mensual') {
-                $response = Http::timeout(10)->withHeaders([
-                    'X-Wanda-Token' => $this->wandaToken,
-                ])->get("{$this->wandaUrl}/api/wanda/resumen", [
-                    'mes'  => $args['mes'],
-                    'anio' => $args['anio'],
-                ]);
-                return $response->json();
+        $resultados = [];
+        $peticiones = [];
+
+        foreach ($llamadas as $i => $llamada) {
+            $peticion = $this->prepararHerramienta($llamada['name'], $llamada['args']);
+            if ($peticion === null) {
+                $resultados[$i] = ['error' => 'Herramienta no encontrada'];
+            } else {
+                $peticiones[$i] = $peticion;
             }
-
-            if ($nombre === 'obtener_resumen_anual') {
-                $params = ['anio' => $args['anio']];
-                if (!empty($args['categoria'])) $params['categoria'] = $args['categoria'];
-
-                $response = Http::timeout(10)->withHeaders([
-                    'X-Wanda-Token' => $this->wandaToken,
-                ])->get("{$this->wandaUrl}/api/wanda/resumen-anual", $params);
-                return $response->json();
-            }
-
-            if ($nombre === 'obtener_cortes_mensuales') {
-                $params = [];
-                if (!empty($args['anio'])) $params['anio'] = $args['anio'];
-                if (!empty($args['mes']))  $params['mes']  = $args['mes'];
-
-                $response = Http::timeout(10)->withHeaders([
-                    'X-Wanda-Token' => $this->wandaToken,
-                ])->get("{$this->wandaUrl}/api/wanda/cortes", $params);
-                return $response->json();
-            }
-
-            if ($nombre === 'obtener_pendientes_cobro') {
-                $response = Http::timeout(10)->withHeaders([
-                    'X-Wanda-Token' => $this->wandaToken,
-                ])->get("{$this->wandaUrl}/api/wanda/pendientes-cobro");
-                return $response->json();
-            }
-
-            return ['error' => 'Herramienta no encontrada'];
-
-        } catch (\Exception $e) {
-            return ['error' => $e->getMessage()];
         }
+
+        if ($peticiones) {
+            $respuestas = Http::pool(function (Pool $pool) use ($peticiones) {
+                foreach ($peticiones as $i => [$ruta, $params]) {
+                    $pool->as((string) $i)
+                        ->timeout(10)
+                        ->withHeaders(['X-Wanda-Token' => $this->wandaToken])
+                        ->get("{$this->wandaUrl}/api/wanda/{$ruta}", $params);
+                }
+            });
+
+            foreach ($peticiones as $i => $_) {
+                $respuesta = $respuestas[(string) $i] ?? null;
+                $resultados[$i] = $respuesta instanceof Response
+                    ? ($respuesta->json() ?? ['error' => "Respuesta vacía (HTTP {$respuesta->status()})"])
+                    : ['error' => 'No se pudo conectar con control general'];
+            }
+        }
+
+        ksort($resultados);
+
+        return $resultados;
+    }
+
+    /** Ruta de /api/wanda/ y parámetros de cada herramienta, o null si no existe. */
+    private function prepararHerramienta(string $nombre, array $args): ?array
+    {
+        return match ($nombre) {
+            'obtener_resumen_mensual'  => ['resumen', ['mes' => $args['mes'] ?? null, 'anio' => $args['anio'] ?? null]],
+            'obtener_resumen_anual'    => ['resumen-anual', array_filter([
+                'anio'      => $args['anio'] ?? null,
+                'categoria' => $args['categoria'] ?? null,
+            ])],
+            'obtener_cortes_mensuales' => ['cortes', array_filter([
+                'anio' => $args['anio'] ?? null,
+                'mes'  => $args['mes'] ?? null,
+            ])],
+            'obtener_pendientes_cobro' => ['pendientes-cobro', []],
+            default                    => null,
+        };
     }
 
     // ─────────────────────────────────────────────────────
@@ -592,27 +633,32 @@ class TelegramController extends Controller
 
     // ─────────────────────────────────────────────────────
     // SESIONES
-    // Guarda el estado del cuestionario en un archivo JSON.
+    // Estado del cuestionario, una entrada de caché por chat. Caduca sola
+    // tras SESION_MINUTOS sin respuesta: antes vivía para siempre en
+    // sesiones.json y un registro abandonado se tragaba la siguiente
+    // pregunta como si fuera la respuesta del cuestionario.
     // ─────────────────────────────────────────────────────
+
+    private const SESION_MINUTOS = 15;
+
+    private function cache(): CacheRepository
+    {
+        return Cache::store(config('app.wanda_cache_store', 'file'));
+    }
 
     private function getSesion($chatId)
     {
-        $data = json_decode(Storage::get('sesiones.json') ?? '{}', true);
-        return $data[$chatId] ?? null;
+        return $this->cache()->get("wanda:sesion:{$chatId}");
     }
 
     private function setSesion($chatId, $sesion)
     {
-        $data = json_decode(Storage::get('sesiones.json') ?? '{}', true);
-        $data[$chatId] = $sesion;
-        Storage::put('sesiones.json', json_encode($data));
+        $this->cache()->put("wanda:sesion:{$chatId}", $sesion, now()->addMinutes(self::SESION_MINUTOS));
     }
 
     private function borrarSesion($chatId)
     {
-        $data = json_decode(Storage::get('sesiones.json') ?? '{}', true);
-        unset($data[$chatId]);
-        Storage::put('sesiones.json', json_encode($data));
+        $this->cache()->forget("wanda:sesion:{$chatId}");
     }
 
     // ─────────────────────────────────────────────────────
@@ -643,12 +689,55 @@ class TelegramController extends Controller
     // Envía un mensaje al usuario.
     // ─────────────────────────────────────────────────────
 
+    /**
+     * Si Telegram rechaza el Markdown (un "_" o "*" suelto en un nombre de
+     * componente, una descripción o el texto de Gemini), se reenvía como texto
+     * plano en vez de perder el mensaje sin aviso.
+     */
     private function sendMessage($chatId, $text)
     {
-        Http::post("https://api.telegram.org/bot{$this->token}/sendMessage", [
-            'chat_id'    => $chatId,
-            'text'       => $text,
-            'parse_mode' => 'Markdown',
-        ]);
+        $url = "https://api.telegram.org/bot{$this->token}/sendMessage";
+
+        try {
+            $response = Http::timeout(10)->post($url, [
+                'chat_id'    => $chatId,
+                'text'       => $text,
+                'parse_mode' => 'Markdown',
+            ]);
+
+            if ($response->successful()) {
+                return;
+            }
+
+            logger()->warning('Wanda: Telegram rechazó el mensaje con Markdown; se reenvía como texto plano', [
+                'status'      => $response->status(),
+                'description' => $response->json('description'),
+            ]);
+
+            $plano = Http::timeout(10)->post($url, ['chat_id' => $chatId, 'text' => $text]);
+
+            if (!$plano->successful()) {
+                logger()->error('Wanda: no se pudo enviar el mensaje a Telegram', [
+                    'status'      => $plano->status(),
+                    'description' => $plano->json('description'),
+                ]);
+            }
+        } catch (\Exception $e) {
+            // Sin el mensaje de la excepción: la URL lleva el token del bot.
+            logger()->error('Wanda: no se pudo conectar con Telegram', ['excepcion' => get_class($e)]);
+        }
+    }
+
+    /** "Escribiendo…" en el chat mientras Wanda trabaja (dura ~5 s o hasta el siguiente mensaje). */
+    private function enviarEscribiendo($chatId): void
+    {
+        try {
+            Http::timeout(5)->post("https://api.telegram.org/bot{$this->token}/sendChatAction", [
+                'chat_id' => $chatId,
+                'action'  => 'typing',
+            ]);
+        } catch (\Exception $e) {
+            // Solo es un indicador visual; si falla, se sigue.
+        }
     }
 }

@@ -129,4 +129,8 @@ return [
     'gemini_api_key' => env('GEMINI_API_KEY'),
     'allowed_users' => env('ALLOWED_USERS', ''),
 
+    // Caché propia de Wanda (sesiones del cuestionario y update_id ya
+    // procesados). "file" por defecto para no depender de la tabla cache.
+    'wanda_cache_store' => env('WANDA_CACHE_STORE', 'file'),
+
 ];
