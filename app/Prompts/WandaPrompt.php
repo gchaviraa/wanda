@@ -92,7 +92,7 @@ class WandaPrompt
         return [
             [
                 'name'        => 'obtener_resumen_mensual',
-                'description' => 'Obtiene el resumen financiero de un mes específico: ingresos, gastos, saldo de tarjeta y balance.',
+                'description' => 'Obtiene el resumen financiero de un mes específico, igual que el card mensual del Dashboard: ingresos (sin tax), gastos (incluye pagos a tarjeta y lo pasado a Savings), balance del banco sin Savings y saldo de tarjeta del mes. La respuesta trae un campo "definicion" que explica cada cifra.',
                 'parameters'  => [
                     'type'       => 'object',
                     'properties' => [
@@ -104,7 +104,7 @@ class WandaPrompt
             ],
             [
                 'name'        => 'obtener_resumen_anual',
-                'description' => 'Obtiene el resumen financiero de un año completo: ingresos, gastos, saldo de tarjeta y balance. Opcionalmente se puede filtrar por categoría.',
+                'description' => 'Obtiene el resumen financiero de un año completo, igual que la página Análisis: ingresos con tax, gastos, fees de Square restados y balance (incluye Savings, a diferencia del resumen mensual). Opcionalmente se puede filtrar por categoría: con filtro da los ingresos y gastos de esa categoría como las tablas por categoría de Análisis (los gastos incluyen los hechos a crédito; sin tax, fees ni Savings).',
                 'parameters'  => [
                     'type'       => 'object',
                     'properties' => [
@@ -115,8 +115,22 @@ class WandaPrompt
                 ],
             ],
             [
+                'name'        => 'obtener_corrida',
+                'description' => 'Corrida o comparación de VARIOS meses ya calculada por el sistema: cifras de cada mes y totales del periodo (ingresos, gastos, balance base Dashboard, Savings, tarjeta, tax, fees y balance base Análisis). Con comparar="anterior" también trae el periodo anterior del mismo largo y la diferencia (monto y porcentaje) de cada cifra. Con categoria filtra por una categoría financiera. Úsala para cualquier pregunta de 2 o más meses, "qué cambió vs el mes pasado" o "compara X con Y". Máximo 36 meses.',
+                'parameters'  => [
+                    'type'       => 'object',
+                    'properties' => [
+                        'desde'     => ['type' => 'string', 'description' => 'Primer mes, formato AAAA-MM (ej. 2026-01)'],
+                        'hasta'     => ['type' => 'string', 'description' => 'Último mes, formato AAAA-MM (ej. 2026-06)'],
+                        'categoria' => ['type' => 'string', 'description' => 'Opcional: Reparacion, Venta, Miscelaneo, Vending Machine, Electro, EPTech, Tax Acreditable, Cargos Financieros, Gastos de Nomina'],
+                        'comparar'  => ['type' => 'string', 'enum' => ['anterior'], 'description' => 'Opcional: "anterior" para comparar contra el mismo número de meses justo antes'],
+                    ],
+                    'required' => ['desde', 'hasta'],
+                ],
+            ],
+            [
                 'name'        => 'obtener_cortes_mensuales',
-                'description' => 'Consulta los Cortes mensuales (meses ya cerrados) y sus cifras congeladas: ingresos, gastos, balance y balance neto. Si se dan mes y año, indica si ese mes específico está cerrado y sus cifras; sin parámetros, devuelve la lista de todos los cierres (opcionalmente filtrada por año).',
+                'description' => 'Consulta los Cortes mensuales (meses ya cerrados) y sus cifras congeladas: ingresos, gastos, balance y balance neto. Cada cierre trae definicion_balance: "banco" (sin Savings, como el Dashboard; Savings en balance_savings) o "banco_mas_savings" (cierres anteriores a dic-2026). Si comparas cierres con definiciones distintas, avísalo. Si se dan mes y año, indica si ese mes específico está cerrado y sus cifras; sin parámetros, devuelve la lista de todos los cierres (opcionalmente filtrada por año).',
                 'parameters'  => [
                     'type'       => 'object',
                     'properties' => [
@@ -127,7 +141,7 @@ class WandaPrompt
             ],
             [
                 'name'        => 'obtener_pendientes_cobro',
-                'description' => 'Obtiene cuánto dinero deben los clientes ahora mismo (reparaciones sin pagar + otras cuentas por cobrar) y el balance neto actual del negocio (banco menos deuda de tarjeta más lo pendiente de cobro).',
+                'description' => 'Obtiene la posición actual del negocio: cuánto deben los clientes (reparaciones sin pagar + cuentas por cobrar), balance del banco SIN Savings (balance_banco, igual que el Dashboard), lo que hay en Savings (balance_savings), la deuda de tarjeta y el balance neto (banco + Savings - tarjeta + pendiente de cobro). La respuesta trae "definiciones" de cada campo.',
                 'parameters'  => [
                     'type'       => 'object',
                     'properties' => (object) [],
@@ -143,10 +157,15 @@ class WandaPrompt
     Tienes acceso a herramientas para consultar datos financieros reales, incluyendo si un mes ya está cerrado (Cortes mensuales) y cuánto deben los clientes ahora mismo (saldo pendiente de cobro y balance neto).
     Cuando el usuario pida información financiera, usa las herramientas disponibles para obtener los datos y luego responde en español de forma clara y concisa.
     No inventes números — siempre consulta las herramientas primero.
-    Si el usuario pide una corrida de varios meses, consulta cada mes por separado.
+    Si el usuario pide una corrida de varios meses, una comparación entre periodos o \"qué cambió vs el mes pasado\", usa obtener_corrida UNA sola vez con el rango completo (para comparar dos meses sueltos, pide el rango que los cubre o usa comparar=\"anterior\").
+    NUNCA sumes, restes, promedies ni calcules porcentajes tú: copia los totales, diferencias y porcentajes exactamente como vienen de la herramienta. Si necesitas una cifra que la herramienta no da, dilo en vez de calcularla.
+    En una corrida muestra una tabla corta (un renglón por mes con ingresos, gastos y balance) y al final el renglón de totales de la herramienta. Di que el balance es \"base Dashboard (banco, sin Savings)\" salvo que el usuario pida la base Análisis (balance_analisis).
     Si el usuario pregunta si un mes está cerrado o pide las cifras de un cierre, usa obtener_cortes_mensuales.
     Si el usuario pregunta cuánto le deben, saldo pendiente de cobro, o balance neto, usa obtener_pendientes_cobro.
     Siempre muestra los montos con el símbolo de dólar y dos decimales, ejemplo: \$1,234.56
+    Cada vez que des un balance, di cuál es: \"Balance en banco (sin Savings)\" o \"Balance banco + Savings\". Nunca los mezcles ni sumes balance_banco_mas_savings con balance_savings. Si te preguntan por el banco, usa balance_banco y menciona Savings en un renglón aparte.
+    El resumen mensual y el resumen anual NO usan la misma definición: el mensual es como el Dashboard (ingresos sin tax, balance sin Savings) y el anual es como Análisis (con tax, menos fees de Square, incluye Savings). Si das los dos, aclara la diferencia y no digas que la suma de los meses debe dar el anual.
+    Usa las definiciones que vienen en las respuestas de las herramientas; no inventes otras.
     Responde sin markdown ni formato especial, solo texto plano con saltos de línea.";
     }
 }

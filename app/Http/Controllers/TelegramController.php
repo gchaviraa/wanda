@@ -364,6 +364,12 @@ class TelegramController extends Controller
                 'mes'  => $args['mes'] ?? null,
             ])],
             'obtener_pendientes_cobro' => ['pendientes-cobro', []],
+            'obtener_corrida'          => ['resumen-rango', array_filter([
+                'desde'     => $args['desde'] ?? null,
+                'hasta'     => $args['hasta'] ?? null,
+                'categoria' => $args['categoria'] ?? null,
+                'comparar'  => $args['comparar'] ?? null,
+            ])],
             default                    => null,
         };
     }
@@ -411,7 +417,11 @@ class TelegramController extends Controller
                 return;
             }
 
-            $texto = "🔍 *Resultados para \"$etiqueta\"* ({$data['total']} encontrados)\n\n";
+            // La API regresa como máximo `limite` resultados; `total` es el real.
+            $mostrados = $data['mostrados'] ?? count($data['resultados']);
+            $texto = $mostrados < $data['total']
+                ? "🔍 *Resultados para \"$etiqueta\"* (mostrando {$mostrados} de {$data['total']})\n\n"
+                : "🔍 *Resultados para \"$etiqueta\"* ({$data['total']} encontrados)\n\n";
 
             foreach ($data['resultados'] as $item) {
                 $specs = $this->formatearSpecs($item);
@@ -427,6 +437,10 @@ class TelegramController extends Controller
                 $texto .= "Stock: {$item['stock']} | Caja: {$item['caja_locacion']}\n";
                 $texto .= "Proveedor: {$item['proveedor']}\n";
                 $texto .= "P/U: {$item['precio']} (Puede variar)\n\n";
+            }
+
+            if ($mostrados < $data['total']) {
+                $texto .= "_Hay " . ($data['total'] - $mostrados) . " más. Sé más específico (número de parte, valor, voltaje) para encontrarlo._";
             }
 
             $this->sendMessage($chatId, $texto);
@@ -694,7 +708,48 @@ class TelegramController extends Controller
      * componente, una descripción o el texto de Gemini), se reenvía como texto
      * plano en vez de perder el mensaje sin aviso.
      */
+    /** Telegram rechaza mensajes de más de 4096 caracteres; se deja margen. */
+    private const MAX_CARACTERES = 4000;
+
     private function sendMessage($chatId, $text)
+    {
+        foreach ($this->partirMensaje((string) $text) as $parte) {
+            $this->enviarParte($chatId, $parte);
+        }
+    }
+
+    /**
+     * Parte un texto largo en pedazos que Telegram acepta, cortando en saltos
+     * de línea (o en espacios si una sola línea es demasiado larga) para no
+     * romper palabras.
+     */
+    private function partirMensaje(string $text): array
+    {
+        $partes = [];
+
+        while (mb_strlen($text) > self::MAX_CARACTERES) {
+            $pedazo = mb_substr($text, 0, self::MAX_CARACTERES);
+            $corte  = mb_strrpos($pedazo, "\n");
+
+            if ($corte === false || $corte < self::MAX_CARACTERES / 2) {
+                $corte = mb_strrpos($pedazo, ' ');
+            }
+            if ($corte === false || $corte === 0) {
+                $corte = self::MAX_CARACTERES;
+            }
+
+            $partes[] = rtrim(mb_substr($text, 0, $corte));
+            $text     = ltrim(mb_substr($text, $corte));
+        }
+
+        if ($text !== '') {
+            $partes[] = $text;
+        }
+
+        return $partes;
+    }
+
+    private function enviarParte($chatId, string $text): void
     {
         $url = "https://api.telegram.org/bot{$this->token}/sendMessage";
 
